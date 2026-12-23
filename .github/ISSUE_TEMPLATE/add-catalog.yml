@@ -1,0 +1,61 @@
+name: Подать каталог в F515 Manager
+description: Заявка на добавление стороннего магазина (каталога) приложений в F515 Manager
+title: "[Каталог] "
+labels: ["catalog-request"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Заполните форму ниже. После отправки бот автоматически проверит доступность JSON-каталога, формат и ссылки на APK и оставит комментарий в заявке.
+        Подробный формат каталога и технические требования: https://lab.dsr.su/#manager-catalog
+
+  - type: input
+    id: name
+    attributes:
+      label: Название каталога
+      description: Подпись вкладки в F515 Manager, до 40 знаков.
+      placeholder: Мой каталог
+    validations:
+      required: true
+
+  - type: input
+    id: url
+    attributes:
+      label: URL файла каталога (HTTPS)
+      description: Прямая общедоступная ссылка HTTPS на порту 443, без логина и пароля в адресе.
+      placeholder: https://example.com/catalog.json
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Описание приложений
+      description: Пара предложений о том, какие приложения размещаются в каталоге.
+      placeholder: Кратко опишите ваши приложения для ГУ F515...
+    validations:
+      required: true
+
+  - type: input
+    id: contact
+    attributes:
+      label: Контакт для связи
+      description: Telegram или GitHub, если потребуются уточнения.
+      placeholder: "@username"
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: agreements
+    attributes:
+      label: Обязательные условия размещения
+      description: Отметьте все пункты, подтверждая согласие с условиями.
+      options:
+        - label: Все программы в каталоге написаны лично мной (размещающим каталог).
+          required: true
+        - label: Приложения созданы без использования реверс-инжиниринга других уже существующих на платформе F515 APK.
+          required: true
+        - label: Я согласен на анализ добавляемых приложений на отсутствие конфликтов с уже существующими приложениями.
+          required: true
+        - label: Каталог и все APK доступны по общедоступным ссылкам HTTPS (порт 443, без авторизации и паролей в адресе), размер каталога не превышает 2 МБ и 500 приложений.
+          required: true

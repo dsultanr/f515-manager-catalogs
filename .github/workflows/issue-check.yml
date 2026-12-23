@@ -1,0 +1,52 @@
+name: Check catalog request issue
+
+on:
+  issues:
+    types: [opened, edited]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-issue:
+    if: contains(github.event.issue.labels.*.name, 'catalog-request')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate catalog request
+        id: check
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          set +e
+          python3 scripts/issue_catalog.py check \
+            --catalogs-dir catalogs \
+            --body-env ISSUE_BODY \
+            --report-file /tmp/report.md
+          status=$?
+          echo "ok=$( [ $status -eq 0 ] && echo true || echo false )" >> "$GITHUB_OUTPUT"
+          cat /tmp/report.md
+
+      - name: Comment and update labels
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('/tmp/report.md', 'utf8');
+            const ok = '${{ steps.check.outputs.ok }}' === 'true';
+            const issue_number = context.issue.number;
+            const { owner, repo } = context.repo;
+
+            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+
+            const addLabel = ok ? 'ready-for-review' : 'needs-fixes';
+            const removeLabel = ok ? 'needs-fixes' : 'ready-for-review';
+            await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [addLabel] });
+            try {
+              await github.rest.issues.removeLabel({ owner, repo, issue_number, name: removeLabel });
+            } catch (e) {
+              // ignore if label wasn't present
+            }

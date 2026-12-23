@@ -1,0 +1,116 @@
+name: Approve and publish catalog
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  approve:
+    if: >-
+      github.event.label.name == 'approved' &&
+      github.event.sender.login == github.repository_owner &&
+      contains(github.event.issue.labels.*.name, 'catalog-request')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Validate and add catalog file
+        id: apply
+        env:
+          ISSUE_BODY: ${{ github.event.issue.body }}
+        run: |
+          set -euo pipefail
+          python3 scripts/issue_catalog.py apply \
+            --catalogs-dir catalogs \
+            --body-env ISSUE_BODY \
+            --issue-number "${{ github.event.issue.number }}" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Commit and push catalog file
+        env:
+          CATALOG_FILE: ${{ steps.apply.outputs.file }}
+          CATALOG_NAME: ${{ steps.apply.outputs.name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$CATALOG_FILE"
+          git commit -m "Добавить каталог ${CATALOG_NAME} (#${{ github.event.issue.number }})"
+          git push origin main
+
+      - name: Trigger lab.dsr.su deploy
+        id: deploy
+        env:
+          DEPLOY_TRIGGER_TOKEN: ${{ secrets.DEPLOY_TRIGGER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_TRIGGER_TOKEN" ]; then
+            echo "triggered=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Secret DEPLOY_TRIGGER_TOKEN is not set; skipped automatic lab.dsr.su deploy."
+            exit 0
+          fi
+          code=$(curl -sS -o /tmp/resp.txt -w '%{http_code}' -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DEPLOY_TRIGGER_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/dsultanr/lab-dsr-su-site/actions/workflows/deploy.yml/dispatches" \
+            -d '{"ref":"main"}')
+          echo "GitHub API response: HTTP $code"
+          cat /tmp/resp.txt
+          test "$code" = "204"
+          echo "triggered=true" >> "$GITHUB_OUTPUT"
+
+      - name: Close issue with confirmation
+        uses: actions/github-script@v7
+        env:
+          CATALOG_FILE: ${{ steps.apply.outputs.file }}
+          CATALOG_NAME: ${{ steps.apply.outputs.name }}
+          DEPLOY_TRIGGERED: ${{ steps.deploy.outputs.triggered }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            const file = process.env.CATALOG_FILE;
+            const name = process.env.CATALOG_NAME;
+            const deployed = process.env.DEPLOY_TRIGGERED === 'true';
+            const deployNote = deployed
+              ? 'Запущено обновление `https://lab.dsr.su/f515-catalogs.json` — каталог появится в F515 Manager в течение нескольких минут.'
+              : '⚠️ Секрет `DEPLOY_TRIGGER_TOKEN` не задан — запустите деплой `lab-dsr-su-site` вручную.';
+
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body: `### 🎉 Каталог одобрен и добавлен\n\nФайл \`${file}\` для **${name}** добавлен в репозиторий.\n\n${deployNote}`
+            });
+            await github.rest.issues.update({
+              owner,
+              repo,
+              issue_number,
+              state: 'closed',
+              state_reason: 'completed'
+            });
+
+      - name: Comment on failure
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const issue_number = context.issue.number;
+            await github.rest.issues.createComment({
+              owner,
+              repo,
+              issue_number,
+              body: '❌ Не удалось автоматически добавить каталог при установке метки `approved`. Подробности — в логах GitHub Actions.'
+            });
+            try {
+              await github.rest.issues.removeLabel({ owner, repo, issue_number, name: 'approved' });
+            } catch (e) {}
