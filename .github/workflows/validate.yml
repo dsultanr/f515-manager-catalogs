@@ -1,0 +1,41 @@
+name: Validate catalogs
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate f515-catalogs.json (PR)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          git show "origin/${GITHUB_BASE_REF}:f515-catalogs.json" > /tmp/base-catalogs.json
+          extra_args=()
+          if git diff --name-only "origin/${GITHUB_BASE_REF}...HEAD" | grep -qx 'f515-catalogs.json'; then
+            extra_args+=(--check-pr-body-env PR_BODY)
+          fi
+          python3 scripts/validate.py f515-catalogs.json \
+            --base /tmp/base-catalogs.json \
+            --fetch \
+            "${extra_args[@]}"
+
+      - name: Validate f515-catalogs.json (main)
+        if: github.event_name != 'pull_request'
+        run: |
+          set -euo pipefail
+          python3 scripts/validate.py f515-catalogs.json --fetch

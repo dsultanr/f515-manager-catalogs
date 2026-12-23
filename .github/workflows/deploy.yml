@@ -1,0 +1,34 @@
+name: Trigger lab.dsr.su deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'f515-catalogs.json'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  trigger-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dispatch deploy workflow on lab-dsr-su-site
+        env:
+          DEPLOY_TRIGGER_TOKEN: ${{ secrets.DEPLOY_TRIGGER_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_TRIGGER_TOKEN" ]; then
+            echo "::error::Secret DEPLOY_TRIGGER_TOKEN is not set. Create a fine-grained PAT with Actions: Read and write for dsultanr/lab-dsr-su-site and add it to repository secrets."
+            exit 1
+          fi
+          code=$(curl -sS -o /tmp/resp.txt -w '%{http_code}' -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${DEPLOY_TRIGGER_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/dsultanr/lab-dsr-su-site/actions/workflows/deploy.yml/dispatches" \
+            -d '{"ref":"main"}')
+          echo "GitHub API response: HTTP $code"
+          cat /tmp/resp.txt
+          test "$code" = "204"
