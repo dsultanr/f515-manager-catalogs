@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'f515-catalogs.json'
+      - 'catalogs/**'
   workflow_dispatch: {}
 
 permissions:

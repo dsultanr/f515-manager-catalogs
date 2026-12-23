@@ -1,21 +1,25 @@
 #!/usr/bin/env python3
-"""Validate f515-catalogs.json and referenced catalog JSON files."""
+"""Validate catalogs/*.json and optionally build f515-catalogs.json."""
 
 import argparse
 import ipaddress
 import json
 import os
+import re
 import socket
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 
+MAX_FILE_BYTES = 16 * 1024
 MAX_INDEX_BYTES = 256 * 1024
 MAX_CATALOGS = 20
 MAX_NAME_LEN = 40
 MAX_CATALOG_BYTES = 2 * 1024 * 1024
 MAX_APPS = 500
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}\.json$")
+
 DEFAULT_ENTRY = {
     "name": "F515 Lab",
     "url": "https://lab.dsr.su/f515-apps.json",
@@ -40,7 +44,6 @@ def is_public_ip(ip_str: str) -> bool:
         or ip.is_unspecified
     ):
         return False
-    # Explicitly block CGNAT 100.64.0.0/10 (also covered by is_private on newer Python)
     if ip.version == 4 and ip in ipaddress.ip_network("100.64.0.0/10"):
         return False
     return True
@@ -76,65 +79,93 @@ def validate_public_https_url(url: str, resolve_dns: bool = False) -> None:
                 )
 
 
-def load_index(path: str) -> list:
-    size = os.path.getsize(path)
-    if size > MAX_INDEX_BYTES:
-        raise ValueError(f"{path} is {size} bytes (max {MAX_INDEX_BYTES})")
-    with open(path, "r", encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, list):
-        raise ValueError("Root JSON value must be an array")
-    if not data:
-        raise ValueError("Catalog list must not be empty")
-    if len(data) > MAX_CATALOGS:
-        raise ValueError(f"Too many catalogs: {len(data)} (max {MAX_CATALOGS})")
-    return data
-
-
-def validate_index_structure(entries: list, resolve_dns: bool = False) -> list:
+def load_catalog_files(catalogs_dir: str, resolve_dns: bool = False):
     errors = []
-    seen_names = set()
-    seen_urls = set()
+    entries = [dict(DEFAULT_ENTRY)]
+    file_entries = []
 
-    if entries[0] != DEFAULT_ENTRY:
-        errors.append(
-            f"First entry must remain {DEFAULT_ENTRY!r}, got {entries[0]!r}"
-        )
+    if not os.path.isdir(catalogs_dir):
+        return entries, file_entries, [f"Directory not found: {catalogs_dir}"]
 
-    for idx, item in enumerate(entries):
-        prefix = f"entries[{idx}]"
-        if not isinstance(item, dict):
-            errors.append(f"{prefix}: expected object")
+    seen_names = {DEFAULT_ENTRY["name"].casefold()}
+    seen_urls = {DEFAULT_ENTRY["url"]}
+
+    names = sorted(
+        f for f in os.listdir(catalogs_dir) if not f.startswith(".")
+    )
+
+    for fname in names:
+        fpath = os.path.join(catalogs_dir, fname)
+        rel = os.path.join("catalogs", fname)
+        if not os.path.isfile(fpath):
+            errors.append(f"{rel}: expected a regular file")
             continue
+        if not SLUG_RE.match(fname):
+            errors.append(
+                f"{rel}: filename must match ^[a-z0-9][a-z0-9-]{{0,39}}\\.json$"
+            )
+            continue
+        size = os.path.getsize(fpath)
+        if size > MAX_FILE_BYTES:
+            errors.append(f"{rel}: file is {size} bytes (max {MAX_FILE_BYTES})")
+            continue
+        try:
+            with open(fpath, "r", encoding="utf-8") as f:
+                item = json.load(f)
+        except Exception as exc:
+            errors.append(f"{rel}: invalid UTF-8 JSON: {exc}")
+            continue
+
+        if not isinstance(item, dict):
+            errors.append(f"{rel}: root JSON value must be an object")
+            continue
+
         extra_keys = set(item.keys()) - {"name", "url"}
         if extra_keys:
-            errors.append(f"{prefix}: unexpected keys {sorted(extra_keys)}")
+            errors.append(f"{rel}: unexpected keys {sorted(extra_keys)}")
+
         name = item.get("name")
         url = item.get("url")
+        ok = True
+
         if not isinstance(name, str) or not name.strip():
-            errors.append(f"{prefix}: 'name' must be a non-empty string")
+            errors.append(f"{rel}: 'name' must be a non-empty string")
+            ok = False
         else:
             if name != name.strip():
-                errors.append(f"{prefix}: 'name' has leading/trailing whitespace")
+                errors.append(f"{rel}: 'name' has leading/trailing whitespace")
+                ok = False
             if len(name) > MAX_NAME_LEN:
                 errors.append(
-                    f"{prefix}: 'name' is {len(name)} chars (max {MAX_NAME_LEN})"
+                    f"{rel}: 'name' is {len(name)} chars (max {MAX_NAME_LEN})"
                 )
+                ok = False
             key = name.casefold()
             if key in seen_names:
-                errors.append(f"{prefix}: duplicate catalog name {name!r}")
+                errors.append(f"{rel}: duplicate catalog name {name!r}")
+                ok = False
             seen_names.add(key)
 
         try:
             validate_public_https_url(url, resolve_dns=resolve_dns)
         except ValueError as exc:
-            errors.append(f"{prefix}: {exc}")
+            errors.append(f"{rel}: {exc}")
+            ok = False
         else:
             if url in seen_urls:
-                errors.append(f"{prefix}: duplicate catalog url {url!r}")
+                errors.append(f"{rel}: duplicate catalog url {url!r}")
+                ok = False
             seen_urls.add(url)
 
-    return errors
+        if ok:
+            entry = {"name": name, "url": url}
+            entries.append(entry)
+            file_entries.append((rel, entry))
+
+    if len(entries) > MAX_CATALOGS:
+        errors.append(f"Too many catalogs: {len(entries)} (max {MAX_CATALOGS})")
+
+    return entries, file_entries, errors
 
 
 def fetch_and_validate_catalog(url: str) -> tuple[int, list[str]]:
@@ -202,7 +233,10 @@ def fetch_and_validate_catalog(url: str) -> tuple[int, list[str]]:
 def check_pr_body(pr_body: str) -> list[str]:
     required = [
         ("написаны лично мной", "подтверждение личного авторства программ"),
-        ("без использования реверс-инжиниринга", "отсутствие реверс-инжиниринга существующих F515 APK"),
+        (
+            "без использования реверс-инжиниринга",
+            "отсутствие реверс-инжиниринга существующих F515 APK",
+        ),
         (
             "согласен на анализ добавляемых приложений на отсутствие конфликтов",
             "согласие на анализ приложений на отсутствие конфликтов",
@@ -222,8 +256,17 @@ def check_pr_body(pr_body: str) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("index", nargs="?", default="f515-catalogs.json")
-    parser.add_argument("--base", help="Path to base f515-catalogs.json for diff checks")
+    parser.add_argument(
+        "--catalogs-dir",
+        default="catalogs",
+        help="Directory with per-catalog JSON files (default: catalogs)",
+    )
+    parser.add_argument(
+        "--changed-file",
+        action="append",
+        default=[],
+        help="Changed file path relative to repo root (can be repeated; strict fetch applies to these)",
+    )
     parser.add_argument("--fetch", action="store_true", help="Fetch and validate catalog URLs")
     parser.add_argument(
         "--strict-all",
@@ -234,43 +277,29 @@ def main() -> int:
         "--check-pr-body-env",
         help="Environment variable containing PR description to check required checkboxes",
     )
+    parser.add_argument(
+        "--output",
+        help="Write assembled f515-catalogs.json to this path",
+    )
     args = parser.parse_args()
 
-    errors = []
+    entries, file_entries, errors = load_catalog_files(
+        args.catalogs_dir, resolve_dns=args.fetch
+    )
     warnings = []
 
-    try:
-        entries = load_index(args.index)
-    except Exception as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        return 1
-
-    errors.extend(validate_index_structure(entries, resolve_dns=args.fetch))
-
-    changed_urls = None
-    if args.base and os.path.exists(args.base):
-        base_entries = load_index(args.base)
-        base_by_url = {e["url"]: e["name"] for e in base_entries if isinstance(e, dict) and "url" in e}
-        cur_by_url = {e["url"]: e["name"] for e in entries if isinstance(e, dict) and "url" in e}
-
-        added = [u for u in cur_by_url if u not in base_by_url]
-        removed = [u for u in base_by_url if u not in cur_by_url]
-        renamed = [u for u in cur_by_url if u in base_by_url and cur_by_url[u] != base_by_url[u]]
-        changed_urls = set(added) | set(renamed)
-
-        print(f"Diff vs base: +{len(added)} added, ~{len(renamed)} renamed, -{len(removed)} removed")
-        for u in added:
-            print(f"  + {cur_by_url[u]} -> {u}")
-        for u in renamed:
-            print(f"  ~ {base_by_url[u]} -> {cur_by_url[u]} ({u})")
-        for u in removed:
-            print(f"  - {base_by_url[u]} ({u})")
+    changed_set = {os.path.normpath(p) for p in args.changed_file}
 
     if args.fetch and not errors:
-        for item in entries:
+        # Always check default catalog on full runs; in PRs strict-check changed catalog files
+        targets = [(None, DEFAULT_ENTRY)] + file_entries
+        for rel, item in targets:
             url = item["url"]
             name = item["name"]
-            is_strict = args.strict_all or changed_urls is None or (url in changed_urls)
+            if args.strict_all or not changed_set:
+                is_strict = True
+            else:
+                is_strict = rel is not None and os.path.normpath(rel) in changed_set
             count, fetch_errs = fetch_and_validate_catalog(url)
             if fetch_errs:
                 if is_strict:
@@ -291,7 +320,22 @@ def main() -> int:
 
     if errors:
         return 1
-    print(f"Validation passed ({len(entries)} catalogs).")
+
+    rendered = json.dumps(entries, ensure_ascii=False, indent=2) + "\n"
+    if len(rendered.encode("utf-8")) > MAX_INDEX_BYTES:
+        print(
+            f"ERROR: assembled f515-catalogs.json exceeds {MAX_INDEX_BYTES} bytes",
+            file=sys.stderr,
+        )
+        return 1
+
+    if args.output:
+        with open(args.output, "w", encoding="utf-8") as f:
+            f.write(rendered)
+        print(f"Wrote {args.output} ({len(entries)} catalogs).")
+    else:
+        print(f"Validation passed ({len(entries)} catalogs).")
+
     return 0
 
 
