@@ -2,7 +2,7 @@ name: Check catalog request issue
 
 on:
   issues:
-    types: [opened, edited]
+    types: [opened, edited, labeled]
 
 permissions:
   contents: read
@@ -10,7 +10,18 @@ permissions:
 
 jobs:
   check-issue:
-    if: contains(github.event.issue.labels.*.name, 'catalog-request')
+    # API submissions can have the form fields but no label.
+    if: >-
+      github.event.issue.state == 'open' &&
+      (
+        (github.event.action == 'labeled' && github.event.label.name == 'catalog-request') ||
+        (github.event.action != 'labeled' && (
+          contains(github.event.issue.labels.*.name, 'catalog-request') ||
+          (contains(github.event.issue.body, '### Название каталога') &&
+           contains(github.event.issue.body, '### URL файла каталога (HTTPS)'))
+        ))
+      )
+    concurrency: catalog-check-${{ github.event.issue.number }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -35,18 +46,32 @@ jobs:
         with:
           script: |
             const fs = require('fs');
-            const body = fs.readFileSync('/tmp/report.md', 'utf8');
+            const marker = '<!-- f515-catalog-check -->';
+            const body = marker + '\n' + fs.readFileSync('/tmp/report.md', 'utf8');
             const ok = '${{ steps.check.outputs.ok }}' === 'true';
             const issue_number = context.issue.number;
             const { owner, repo } = context.repo;
 
-            await github.rest.issues.createComment({ owner, repo, issue_number, body });
+            const params = { owner, repo, issue_number };
+            const { data: issue } = await github.rest.issues.get(params);
+            if (issue.state !== 'open' || issue.body !== context.payload.issue.body) return;
+
+            // Opening a labeled issue can deliver both opened and labeled.
+            const comments = await github.paginate(github.rest.issues.listComments, params);
+            const report = comments.find(c =>
+              c.user?.login === 'github-actions[bot]' && c.body?.startsWith(marker)
+            );
+            if (!report) {
+              await github.rest.issues.createComment({ ...params, body });
+            } else if (report.body !== body) {
+              await github.rest.issues.updateComment({ owner, repo, comment_id: report.id, body });
+            }
 
             const addLabel = ok ? 'ready-for-review' : 'needs-fixes';
             const removeLabel = ok ? 'needs-fixes' : 'ready-for-review';
-            await github.rest.issues.addLabels({ owner, repo, issue_number, labels: [addLabel] });
-            try {
-              await github.rest.issues.removeLabel({ owner, repo, issue_number, name: removeLabel });
-            } catch (e) {
-              // ignore if label wasn't present
+            const current = issue.labels.map(label => label.name);
+            const labels = ['catalog-request', addLabel].filter(name => !current.includes(name));
+            if (labels.length) await github.rest.issues.addLabels({ ...params, labels });
+            if (current.includes(removeLabel)) {
+              await github.rest.issues.removeLabel({ ...params, name: removeLabel });
             }
